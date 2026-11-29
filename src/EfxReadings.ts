@@ -15,6 +15,44 @@ export function isHeld(document: vscode.TextDocument): boolean {
 }
 
 /**
+ * An answer, or a CancellationError once VS Code no longer waits for it. The answer is waited for in
+ * any case, so that its failure, if it fails, is handled.
+ */
+export function unlessCancelled<T>(answer: Promise<T>, token: vscode.CancellationToken): Promise<T> {
+  return new Promise((resolve, reject) => {
+    if (token.isCancellationRequested) {
+      answer.catch(() => undefined);
+      reject(new vscode.CancellationError());
+      return;
+    }
+    const listener = token.onCancellationRequested(() => reject(new vscode.CancellationError()));
+    answer.then(resolve, reject).finally(() => listener.dispose());
+  });
+}
+
+/** Cancels a request that VS Code no longer waits for, before it starts any work. */
+export function checkNotCancelled(token: vscode.CancellationToken): void {
+  if (token.isCancellationRequested) {
+    throw new vscode.CancellationError();
+  }
+}
+
+/**
+ * Cancels a request for a document that is no longer read as it was asked: a language or a kind of
+ * file chosen meanwhile makes its answer one for another reading, and a document that VS Code no
+ * longer holds has none, whose request would replace that of a document opened for the same file.
+ * Where the answer is for one version of the document only (version), an edit meanwhile cancels it too.
+ */
+export function checkStillReads(readings: EfxReadings, document: vscode.TextDocument, language: EfxLanguage,
+  reading: EfxReading, version?: number): void {
+  const readingNow = EfxLanguage.of(document) === language ? readings.knownReadingOf(document, language) : undefined;
+  if (!isHeld(document) || (version !== undefined && document.version !== version) || readingNow?.version !== reading.version
+    || readingNow.kind !== reading.kind) {
+    throw new vscode.CancellationError();
+  }
+}
+
+/**
  * What each EFX document holds: the version of EFX and the kind of file, template or rules, that its
  * text reads as best when the document opens (inferEfx), which the worker tells (EfxWorker), as it
  * may read a long start.

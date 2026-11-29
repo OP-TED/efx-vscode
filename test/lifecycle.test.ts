@@ -6,21 +6,24 @@ import * as path from 'node:path';
 import type { Worker } from 'node:worker_threads';
 import type { EfxReading } from '@op-ted/efx-syntax-highlighter';
 import * as vscode from 'vscode';
+import { EfxCompletions } from '../src/EfxCompletions';
 import { EfxLanguage } from '../src/EfxLanguage';
-import { EfxReadings } from '../src/EfxReadings';
+import { EfxReadings, unlessCancelled } from '../src/EfxReadings';
 import { EfxSemanticTokens } from '../src/EfxSemanticTokens';
 import { EfxWorker } from '../src/EfxWorker';
-import type { EfxRequest } from '../src/worker';
+import { METHODS, type EfxRequest } from '../src/worker';
 import { EfxFiles } from './EfxFiles';
+import { until } from './until';
 
 // The parts of the extension, made apart from the one VS Code runs, with a stand-in for the worker or
 // for the readings, whose answers a test gives when it chooses: what they do when things change while
 // they wait.
 
-/** A request to a stand-in for the worker, with what it answers. */
+/** A request to a stand-in for the worker, with the requests it replaces, and what it answers. */
 interface Asked {
   readonly method: string;
   readonly params: { readonly text: string; readonly version?: number; readonly reading?: EfxReading };
+  readonly replacing: string | undefined;
   readonly answer: (result: unknown) => void;
   readonly fail: (error: Error) => void;
 }
@@ -28,7 +31,8 @@ interface Asked {
 /** A stand-in for the worker, which keeps its requests for the test to answer. */
 function standInWorker(asked: Asked[]): EfxWorker {
   return {
-    run: (method: string, params: Asked['params']) => new Promise((answer, fail) => asked.push({ method, params, answer, fail })),
+    run: (method: string, params: Asked['params'], replacing?: string) =>
+      new Promise((answer, fail) => asked.push({ method, params, replacing, answer, fail })),
   } as unknown as EfxWorker;
 }
 
@@ -37,13 +41,9 @@ function standInWorker(asked: Asked[]): EfxWorker {
  * gives those requests: a part of the extension made apart also reads the documents already open.
  */
 async function askedAbout(asked: Asked[], text: string, count: number): Promise<Asked[]> {
-  for (;;) {
-    const about = asked.filter(({ params }) => params.text === text);
-    if (about.length >= count) {
-      return about;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
+  const about = () => asked.filter(({ params }) => params.text === text);
+  await until(() => about().length >= count, () => `the stand-in for the worker was asked ${about().length} times about ${JSON.stringify(text)}, not ${count}`);
+  return about();
 }
 
 /** A stand-in for the worker thread that EfxWorker starts, which keeps the requests it is given for the test to answer. */
@@ -66,18 +66,16 @@ class StandInThread extends EventEmitter {
 
 const NOT_CANCELLED = new vscode.CancellationTokenSource().token;
 
+/** What the worker is asked for the completions of a text. */
+type CompletionsParameters = Parameters<typeof METHODS.completions>[0];
+
 /** Closes a document without saving it, as an editor that shows it closes, and waits until VS Code has closed it. */
 async function closeDocument(document: vscode.TextDocument): Promise<void> {
   await vscode.window.showTextDocument(document);
   await vscode.commands.executeCommand(document.isUntitled ? 'workbench.action.revertAndCloseActiveEditor'
     : 'workbench.action.closeActiveEditor');
-  while (!document.isClosed) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
+  await until(() => document.isClosed, () => `VS Code did not close ${document.uri.toString()}`);
 }
-
-// How long a test waits to see that a document's language is not changed.
-const SETTLING_TIME = 1000;
 
 suite('What the extension does when things change while it waits', () => {
   teardown(() => EfxFiles.closeAll());
@@ -174,8 +172,12 @@ suite('What the extension does when things change while it waits', () => {
       const document = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
       const [opening] = await askedAbout(asked, text, 1);
       const chosen = await vscode.languages.setTextDocumentLanguage(document, 'plaintext');
+      // A request for the document's reading as EFX-2 waits for the reading as it opens, and ends,
+      // as the document is no longer EFX-2, once the extension has dealt with that reading's answer:
+      // a switch of language would have started by then.
+      const dealtWith = readings.readingOf(document, EfxLanguage.EFX_2);
       opening.answer({ version: 1, kind: 'template' });
-      await new Promise((resolve) => setTimeout(resolve, SETTLING_TIME));
+      await assert.rejects(dealtWith, vscode.CancellationError);
       assert.equal(chosen.languageId, 'plaintext');
       assert.equal(vscode.workspace.textDocuments.find(({ uri }) => uri.fsPath === file)?.languageId, 'plaintext');
     } finally {
@@ -192,9 +194,11 @@ suite('What the extension does when things change while it waits', () => {
     const readings = new EfxReadings(standInWorker(asked));
     try {
       const document = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
+      // A request made while the reading as it opens runs shares its failure.
+      const failing = readings.readingOf(document, EfxLanguage.EFX_2);
       (await askedAbout(asked, text, 1))[0].fail(new Error('The EFX worker stopped'));
+      await assert.rejects(failing, /The EFX worker stopped/);
       // The next request, once the failure is known.
-      await new Promise((resolve) => setTimeout(resolve, 0));
       const reading = readings.readingOf(document, EfxLanguage.EFX_2);
       const about = await askedAbout(asked, text, 2);
       about[1].answer({ version: 2, kind: 'rules' });
@@ -270,6 +274,382 @@ suite('What the extension does when things change while it waits', () => {
       readings.dispose();
       await closeDocument(document);
     }
+  });
+
+  // What the extension host does with the semantic tokens that the worker builds: it hands VS Code
+  // the worker's very numbers, with no conversion, as a copy, so that the answer it keeps for the
+  // next request stays whole; and it sends the worker the document's text once for its version.
+  // VS Code's documents cannot be watched, as they are frozen, and the extension refuses a stand-in
+  // for one, so the test counts the texts sent to the worker, not each reading of the text. It does not
+  // show how long the host takes to copy the text and the numbers, nor how long VS Code takes to
+  // carry them to the window: only a clock could tell, and then on one machine only.
+  test('the tokens handed to VS Code are the worker\'s numbers, copied, from one text sent per version of a document', async () => {
+    const text = 'WITH ND-Root DISPLAY a document whose tokens are handed on;\n';
+    const document = await vscode.workspace.openTextDocument({ language: 'efx', content: text });
+    try {
+      const readings = {
+        readingOf: () => Promise.resolve({ version: 2, kind: 'template' }),
+        knownReadingOf: () => ({ version: 2, kind: 'template' }),
+      } as unknown as EfxReadings;
+      const asked: Asked[] = [];
+      const provider = new EfxSemanticTokens(readings, standInWorker(asked));
+      const numbers = Uint32Array.from([0, 0, 4, 1, 0, 0, 5, 7, 2, 0]);
+      const first = provider.provideDocumentSemanticTokens(document, NOT_CANCELLED);
+      const [request] = await askedAbout(asked, text, 1);
+      request.answer(numbers);
+      const handed = (await first).data;
+      assert.deepEqual([handed.constructor, [...handed]], [Uint32Array, [...numbers]]);
+      assert.notEqual(handed.buffer, numbers.buffer);
+      // VS Code may change what it is given: asked again for the same version, the host gives the
+      // worker's numbers again, from the answer it kept, and sends no text.
+      handed.fill(9);
+      assert.deepEqual([...(await provider.provideDocumentSemanticTokens(document, NOT_CANCELLED)).data], [...numbers]);
+      assert.deepEqual(asked.map(({ method, params }) => [method, params.text]), [['semanticTokens', text]]);
+    } finally {
+      await closeDocument(document);
+    }
+  });
+
+  test('the completions ask the worker for the text, the offset and the kind, and give VS Code\'s items', async () => {
+    const text = 'WITH ND-Root COMPUTE co';
+    const document = await vscode.workspace.openTextDocument({ language: 'efx', content: text });
+    try {
+      const readings = {
+        readingOf: () => Promise.resolve({ version: 2, kind: 'rules' }),
+        knownReadingOf: () => ({ version: 2, kind: 'rules' }),
+      } as unknown as EfxReadings;
+      const asked: Asked[] = [];
+      const completions = new EfxCompletions(readings, standInWorker(asked))
+        .provideCompletionItems(document, document.positionAt(text.length), NOT_CANCELLED);
+      const [request] = await askedAbout(asked, text, 1);
+      assert.deepEqual([request.method, request.params, request.replacing],
+        ['completions', { text, position: text.length, asked: text.length, kind: 'rules' }, `${document.uri.toString()} completions`]);
+      // An item of each kind; a function whose name holds a $, which a snippet must not read as a placeholder.
+      request.answer({ from: 21, items: [
+        { label: 'a$b', kind: 'function', type: 'NUMBER', signatures: ['a$b(x NUMBER, y TEXT) -> NUMBER', 'a$b(x NUMBER) -> NUMBER'],
+          insert: 'a$b(${x}, ${y})' },
+        { label: 'and', kind: 'keyword', insert: 'and' },
+        { label: 'rawValue', kind: 'property', type: 'TEXT', insert: 'rawValue' },
+        { label: 'BT-01-notice', kind: 'field', insert: 'BT-01-notice' },
+        { label: 'ND-Lot', kind: 'node', type: 'Lot', insert: 'ND-Lot' },
+        { label: '$x', kind: 'variable', insert: '$x' },
+      ] });
+      const { items } = await completions;
+      const { Function, Keyword, Property, Field, Module, Variable } = vscode.CompletionItemKind;
+      assert.deepEqual(items.map(({ label, kind, detail }) => [label, kind, detail]), [['a$b', Function, 'NUMBER'],
+        ['and', Keyword, undefined], ['rawValue', Property, 'TEXT'], ['BT-01-notice', Field, 'field'], ['ND-Lot', Module, 'Lot'],
+        ['$x', Variable, undefined]]);
+      const [call] = items;
+      assert.ok(call.insertText instanceof vscode.SnippetString);
+      assert.equal(call.insertText.value, 'a\\$b(${1:x}, ${2:y})');
+      assert.equal((call.documentation as vscode.MarkdownString).value,
+        '\n```efx\na$b(x NUMBER, y TEXT) -> NUMBER\na$b(x NUMBER) -> NUMBER\n```\n');
+      assert.deepEqual(items.slice(1).map(({ insertText }) => insertText), ['and', 'rawValue', 'BT-01-notice', 'ND-Lot', '$x']);
+      for (const { range } of items) {
+        assert.deepEqual(range, new vscode.Range(0, 21, 0, 23));
+      }
+    } finally {
+      await closeDocument(document);
+    }
+  });
+
+  /**
+   * A provider of completions on stand-ins, asked where ‸ marks a new template that holds a text: in an
+   * editor that shows it, with the focus, its cursor there, as VS Code's suggestions ask; or, where no
+   * editor asks, as another extension may, with the document in no editor.
+   */
+  async function completionsOf(marked: string, editorAsks = true):
+    Promise<{ document: vscode.TextDocument; asked: Asked[]; list: Promise<vscode.CompletionList> }> {
+    const document = await vscode.workspace.openTextDocument({ language: 'efx', content: marked.replace('‸', '') });
+    const position = document.positionAt(marked.indexOf('‸'));
+    if (editorAsks) {
+      const editor = await vscode.window.showTextDocument(document);
+      editor.selection = new vscode.Selection(position, position);
+    }
+    const readings = {
+      readingOf: () => Promise.resolve({ version: 2, kind: 'template' }),
+      knownReadingOf: () => ({ version: 2, kind: 'template' }),
+    } as unknown as EfxReadings;
+    const asked: Asked[] = [];
+    const list = new EfxCompletions(readings, standInWorker(asked)).provideCompletionItems(document, position, NOT_CANCELLED);
+    return { document, asked, list };
+  }
+
+  /** Waits until a stand-in for the worker has been asked so many times. */
+  async function askedTimes(asked: Asked[], count: number): Promise<void> {
+    await until(() => asked.length >= count, () => `the stand-in for the worker was asked ${asked.length} times, not ${count}`);
+  }
+
+  /** Answers a request to a stand-in for the worker as the worker does, once it has been asked so many times. */
+  async function answerAsTheWorker(asked: Asked[], count: number): Promise<CompletionsParameters> {
+    await askedTimes(asked, count);
+    const { params, answer } = asked[count - 1];
+    answer(METHODS.completions(params as CompletionsParameters));
+    return params as CompletionsParameters;
+  }
+
+  /** What a list of completions offers: the labels of its items, the ranges they replace, each once, and whether it is complete. */
+  async function offeredBy(list: Promise<vscode.CompletionList>): Promise<{ labels: string[]; ranges: vscode.Range[]; complete: boolean }> {
+    const { items, isIncomplete } = await list;
+    const ranges: vscode.Range[] = [];
+    for (const { range } of items as (vscode.CompletionItem & { range: vscode.Range })[]) {
+      if (!ranges.some((other) => other.isEqual(range))) {
+        ranges.push(range);
+      }
+    }
+    return { labels: items.map(({ label }) => (typeof label === 'string' ? label : label.label)), ranges, complete: !isIncomplete };
+  }
+
+  // What VS Code does with an answer that comes once the cursor has moved on: test/completions.test.ts.
+  suite('The completions of a document edited while the worker reads them', () => {
+    const TEXT = "LET text:$title = 'x';\n--- MAIN ---\nWITH ND-Root DISPLAY ${$ti";
+    // What replaces the word $ti, which VS Code asked about.
+    const AT_TI = new vscode.Range(2, 23, 2, 26);
+
+    test('are read again at the cursor, as the word is typed on', async () => {
+      const { document, asked, list } = await completionsOf(`${TEXT}‸`);
+      try {
+        await askedTimes(asked, 1);
+        await vscode.commands.executeCommand('type', { text: 'tl' });
+        await answerAsTheWorker(asked, 1);
+        assert.deepEqual(await answerAsTheWorker(asked, 2),
+          { text: `${TEXT}tl`, position: TEXT.length + 2, asked: TEXT.length, kind: 'template' });
+        const { labels, ranges, complete } = await offeredBy(list);
+        assert.ok(labels.includes('$title'), labels.join(' '));
+        assert.deepEqual([ranges, complete, asked.length], [[AT_TI], true, 2]);
+      } finally {
+        await closeDocument(document);
+      }
+    });
+
+    test('are read again for as long as the document changes, also as it is rubbed out to where it was asked', async () => {
+      const { document, asked, list } = await completionsOf(`${TEXT}‸`);
+      try {
+        await askedTimes(asked, 1);
+        await vscode.commands.executeCommand('type', { text: 'tl' });
+        await answerAsTheWorker(asked, 1);
+        await askedTimes(asked, 2);
+        for (const _ of 'tl') {
+          await vscode.commands.executeCommand('deleteLeft');
+        }
+        await answerAsTheWorker(asked, 2);
+        assert.deepEqual(await answerAsTheWorker(asked, 3), { text: TEXT, position: TEXT.length, asked: TEXT.length, kind: 'template' });
+        const { labels, ranges, complete } = await offeredBy(list);
+        assert.ok(labels.includes('$title'), labels.join(' '));
+        assert.deepEqual([ranges, complete, asked.length], [[AT_TI], true, 3]);
+      } finally {
+        await closeDocument(document);
+      }
+    });
+
+    test('are read again with a declaration renamed meanwhile, the cursor where it was', async () => {
+      const { document, asked, list } = await completionsOf(`${TEXT}‸`);
+      try {
+        await askedTimes(asked, 1);
+        const edit = new vscode.WorkspaceEdit();
+        edit.replace(document.uri, new vscode.Range(0, 10, 0, 15), 'tints');
+        await vscode.workspace.applyEdit(edit);
+        await answerAsTheWorker(asked, 1);
+        await answerAsTheWorker(asked, 2);
+        const { labels, ranges, complete } = await offeredBy(list);
+        assert.ok(labels.includes('$tints') && !labels.includes('$title'), labels.join(' '));
+        assert.deepEqual([ranges, complete, asked.length], [[AT_TI], true, 2]);
+      } finally {
+        await closeDocument(document);
+      }
+    });
+
+    // VS Code goes on with its request while the arrow keys move the cursor in the word; here, the test moves it.
+    test('are read again where the cursor has moved meanwhile, in the word asked about', async () => {
+      const { document, asked, list } = await completionsOf(`${TEXT.slice(0, -1)}‸i`);
+      try {
+        await askedTimes(asked, 1);
+        const editor = vscode.window.activeTextEditor as vscode.TextEditor;
+        editor.selection = new vscode.Selection(2, 26, 2, 26);
+        await answerAsTheWorker(asked, 1);
+        assert.deepEqual(await answerAsTheWorker(asked, 2),
+          { text: TEXT, position: TEXT.length, asked: TEXT.length - 1, kind: 'template' });
+        const { labels, ranges, complete } = await offeredBy(list);
+        assert.ok(labels.includes('$title'), labels.join(' '));
+        assert.deepEqual([ranges, complete, asked.length], [[new vscode.Range(2, 23, 2, 25)], true, 2]);
+      } finally {
+        await closeDocument(document);
+      }
+    });
+
+    // As Ctrl+Space where no word is: the worker offers what is asked for, in template text too.
+    test('are read again as asked for where they were, as a word is typed there', async () => {
+      const text = '--- MAIN ---\nWITH ND-Root WHEN BT-01-notice is present DISPLAY yes ';
+      const { document, asked, list } = await completionsOf(`${text}‸`);
+      try {
+        await askedTimes(asked, 1);
+        await vscode.commands.executeCommand('type', { text: 'O' });
+        await answerAsTheWorker(asked, 1);
+        assert.deepEqual(await answerAsTheWorker(asked, 2), { text: `${text}O`, position: text.length + 1, asked: text.length, kind: 'template' });
+        const at = document.positionAt(text.length);
+        assert.deepEqual([await offeredBy(list), asked.length],
+          [{ labels: ['OTHERWISE', 'WHEN', 'OTHERWISE DISPLAY'], ranges: [new vscode.Range(at, at)], complete: true }, 2]);
+      } finally {
+        await closeDocument(document);
+      }
+    });
+
+    // VS Code then asks again at the new word, as it does not with items for the word it asked about.
+    test('give nothing once the cursor is in another word', async () => {
+      const { document, asked, list } = await completionsOf(`${TEXT}‸`);
+      try {
+        await askedTimes(asked, 1);
+        await vscode.commands.executeCommand('type', { text: 'tle} ${t' });
+        await answerAsTheWorker(asked, 1);
+        const { text, position } = await answerAsTheWorker(asked, 2);
+        assert.equal(text.slice(position - 4, position), ' ${t');
+        assert.deepEqual([await offeredBy(list), asked.length], [{ labels: [], ranges: [], complete: true }, 2]);
+      } finally {
+        await closeDocument(document);
+      }
+    });
+
+    // VS Code then asks again, or has ended its suggestions; another extension may have asked at the cursor.
+    test('are read again at the position asked once the editor has lost the focus, or selects text, or its cursor has gone back or down', async () => {
+      const other = await vscode.workspace.openTextDocument({ language: 'efx', content: '' });
+      const changes: Record<string, () => Thenable<unknown>> = {
+        'the focus lost': () => vscode.commands.executeCommand('type', { text: 'tl' }).then(() => vscode.window.showTextDocument(other)),
+        'text selected': () => vscode.commands.executeCommand('type', { text: 'tl' }).then(() => {
+          (vscode.window.activeTextEditor as vscode.TextEditor).selection = new vscode.Selection(2, 0, 2, 5);
+        }),
+        'the cursor gone back': () => vscode.commands.executeCommand('deleteLeft'),
+        'the cursor gone down': () => vscode.commands.executeCommand('type', { text: 'tle}\n' }),
+      };
+      try {
+        for (const [name, change] of Object.entries(changes)) {
+          const { document, asked, list } = await completionsOf(`${TEXT}‸`);
+          try {
+            await askedTimes(asked, 1);
+            await change();
+            await answerAsTheWorker(asked, 1);
+            const { text, position, asked: at } = await answerAsTheWorker(asked, 2);
+            assert.deepEqual([position, at, text], [document.offsetAt(new vscode.Position(2, 26)), position, document.getText()], name);
+            const { labels, ranges, complete } = await offeredBy(list);
+            assert.ok(labels.includes('$title'), `${name}: ${labels.join(' ')}`);
+            assert.deepEqual([ranges, complete, asked.length], [[AT_TI], true, 2], name);
+          } finally {
+            await closeDocument(document);
+          }
+        }
+      } finally {
+        await closeDocument(other);
+      }
+    });
+
+    // As another extension may ask at the cursor: the answer is not dropped.
+    test('are given for the position asked once the editor has lost the focus, the document unchanged', async () => {
+      const other = await vscode.workspace.openTextDocument({ language: 'efx', content: '' });
+      const { document, asked, list } = await completionsOf(`${TEXT}‸`);
+      try {
+        await askedTimes(asked, 1);
+        await vscode.window.showTextDocument(other);
+        await answerAsTheWorker(asked, 1);
+        const { labels, ranges, complete } = await offeredBy(list);
+        assert.ok(labels.includes('$title'), labels.join(' '));
+        assert.deepEqual([ranges, complete, asked.length], [[AT_TI], true, 1]);
+      } finally {
+        await closeDocument(document);
+        await closeDocument(other);
+      }
+    });
+
+    test('are read again at the position asked where no editor asks', async () => {
+      const { document, asked, list } = await completionsOf(`${TEXT}‸`, false);
+      try {
+        await askedTimes(asked, 1);
+        const edit = new vscode.WorkspaceEdit();
+        edit.insert(document.uri, document.positionAt(TEXT.length), 'tl');
+        await vscode.workspace.applyEdit(edit);
+        await answerAsTheWorker(asked, 1);
+        assert.deepEqual(await answerAsTheWorker(asked, 2), { text: `${TEXT}tl`, position: TEXT.length, asked: TEXT.length, kind: 'template' });
+        const { labels, ranges, complete } = await offeredBy(list);
+        assert.ok(labels.includes('$title'), labels.join(' '));
+        assert.deepEqual([ranges, complete, asked.length], [[AT_TI], true, 2]);
+      } finally {
+        await closeDocument(document);
+      }
+    });
+  });
+
+  test('the completions of a kind of file chosen away while the worker reads them are dropped', async () => {
+    const text = 'WITH ND-Root COMPUTE co';
+    const document = await vscode.workspace.openTextDocument({ language: 'efx', content: text });
+    try {
+      let kind = 'rules';
+      const readings = {
+        readingOf: () => Promise.resolve({ version: 2, kind }),
+        knownReadingOf: () => ({ version: 2, kind }),
+      } as unknown as EfxReadings;
+      const asked: Asked[] = [];
+      const completions = new EfxCompletions(readings, standInWorker(asked))
+        .provideCompletionItems(document, document.positionAt(text.length), NOT_CANCELLED);
+      const [request] = await askedAbout(asked, text, 1);
+      kind = 'template';
+      request.answer({ from: 21, items: [{ label: 'count', kind: 'keyword', insert: 'count' }] });
+      await assert.rejects(completions, vscode.CancellationError);
+    } finally {
+      await closeDocument(document);
+    }
+  });
+
+  test('a request that VS Code no longer waits for when it comes starts no work', async () => {
+    const document = await vscode.workspace.openTextDocument({ language: 'efx', content: 'WITH ND-Root COMPUTE co' });
+    try {
+      let readings = 0;
+      const readingsStandIn = {
+        readingOf: () => {
+          readings += 1;
+          return Promise.reject(new Error('The reading failed'));
+        },
+        knownReadingOf: () => undefined,
+      } as unknown as EfxReadings;
+      const asked: Asked[] = [];
+      const cancelled = new vscode.CancellationTokenSource();
+      cancelled.cancel();
+      await assert.rejects(new EfxCompletions(readingsStandIn, standInWorker(asked))
+        .provideCompletionItems(document, document.positionAt(23), cancelled.token), vscode.CancellationError);
+      await assert.rejects(new EfxSemanticTokens(readingsStandIn, standInWorker(asked))
+        .provideDocumentSemanticTokens(document, cancelled.token), vscode.CancellationError);
+      assert.deepEqual([readings, asked.length], [0, 0]);
+    } finally {
+      await closeDocument(document);
+    }
+  });
+
+  test('an answer that fails once VS Code no longer waits for it leaves no failure unhandled', async () => {
+    const unhandled: unknown[] = [];
+    const listener = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', listener);
+    try {
+      const cancelled = new vscode.CancellationTokenSource();
+      cancelled.cancel();
+      await assert.rejects(unlessCancelled(Promise.reject(new Error('The reading failed')), cancelled.token), vscode.CancellationError);
+      // Node tells of a rejection that nothing handles once the work of the current turn of its event
+      // loop is done: after one more turn, it would have.
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      process.off('unhandledRejection', listener);
+    }
+    assert.deepEqual(unhandled, []);
+  });
+
+  // VS Code asks while typing only after a character of a word (completions.test.ts).
+  test('the worker takes the completions as asked for where no word ends at the cursor, and as typed where one does', () => {
+    const at = (text: string) => METHODS.completions({ text, position: text.length, asked: text.length, kind: 'template' });
+    const line = '--- MAIN ---\nWITH ND-Root WHEN BT-01-notice is present DISPLAY yes';
+    assert.deepEqual(at(`${line} `)?.items.map(({ label }) => label), ['OTHERWISE', 'WHEN', 'OTHERWISE DISPLAY']);
+    assert.equal(at(`${line} O`), null);
+    assert.ok(at('--- MAIN ---\nWITH ND-Root DISPLAY ${')?.items.some(({ label }) => label === 'count'));
+    assert.ok(at('--- MAIN ---\nWITH ND-Root DISPLAY ${co')?.items.some(({ label }) => label === 'count'));
+    // Behind a word of twenty thousand characters, and at its end.
+    const long = 'a'.repeat(20_000);
+    assert.ok(at(`// ${long}\n--- MAIN ---\nWITH ND-Root DISPLAY \${co`)?.items.some(({ label }) => label === 'count'));
+    assert.equal(at(`--- MAIN ---\nWITH ND-Root WHEN BT-01-notice is present DISPLAY ${long}`), null);
   });
 
   test('once disposed, the readings and the worker take no more work', async () => {

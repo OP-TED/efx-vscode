@@ -7,14 +7,12 @@ import * as vscode from 'vscode';
 import { TOKEN_KINDS } from '../src/EfxTokenKinds';
 import { EfxFiles } from './EfxFiles';
 import { SemanticTokens } from './SemanticTokens';
+import { until } from './until';
 
 const extension = vscode.extensions.getExtension('op-ted.efx-vscode');
 
 // Rules, whose * of the notice types a template would read as a product.
 const RULES = '--- STAGE 1a ---\nWITH ND-Root ASSERT BT-01-notice is present AS ERROR R-000-001 FOR BT-01-notice IN *;\n';
-
-// How long a test waits for a choice to show before it picks.
-const QUICK_PICK_TIME = 500;
 
 /** A new, empty EFX-2 file in the active editor, coloured once while it is empty: as a template. */
 async function newFile(): Promise<{ document: vscode.TextDocument; editor: vscode.TextEditor }> {
@@ -135,10 +133,16 @@ suite('Semantic colours', () => {
   test('colour a file as the kind picked from the status bar', async () => {
     const document = await EfxFiles.open('rules.efx');
     assert.equal((await SemanticTokens.of(document)).at('*'), 'efxWord');
-    // The choice offers Template, then Rules: Template is the one selected when it shows.
-    const choosing = vscode.commands.executeCommand('efx.chooseKind');
-    await new Promise((resolve) => setTimeout(resolve, QUICK_PICK_TIME));
-    await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem');
+    // The choice offers Template, then Rules: Template is the one selected when it shows. It shows on
+    // its own, and accepting does nothing before it shows: the test accepts until the command has ended.
+    let chosen = false;
+    const choosing = vscode.commands.executeCommand('efx.chooseKind').then(() => { chosen = true; });
+    await until(async () => {
+      if (!chosen) {
+        await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem');
+      }
+      return chosen;
+    }, 'the choice of the kind of file did not end');
     await choosing;
     assert.notEqual((await SemanticTokens.of(document)).at('*'), 'efxWord');
   });
