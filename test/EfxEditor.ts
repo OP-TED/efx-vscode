@@ -7,9 +7,9 @@ import * as vscode from 'vscode';
 export class EfxEditor {
   private constructor(private readonly editor: vscode.TextEditor) {}
 
-  /** Opens a new, untitled EFX document that holds the text, in an editor that becomes the active one. */
-  static async open(text: string): Promise<EfxEditor> {
-    const document = await vscode.workspace.openTextDocument({ language: 'efx', content: text });
+  /** Opens a new, untitled EFX document that holds the text, EFX-2 or of the language given, in an editor that becomes the active one. */
+  static async open(text: string, language = 'efx'): Promise<EfxEditor> {
+    const document = await vscode.workspace.openTextDocument({ language, content: text });
     return new EfxEditor(await vscode.window.showTextDocument(document));
   }
 
@@ -25,6 +25,11 @@ export class EfxEditor {
   set cursor(offset: number) {
     const position = this.editor.document.positionAt(offset);
     this.editor.selection = new vscode.Selection(position, position);
+  }
+
+  /** The text the selection holds. */
+  get selectedText(): string {
+    return this.editor.document.getText(this.editor.selection);
   }
 
   selectAll(): void {

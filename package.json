@@ -2,7 +2,7 @@
   "name": "efx-vscode",
   "displayName": "EFX",
   "description": "Support for EFX, the expression and template language of the eForms SDK.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "op-ted",
   "author": {
     "name": "Publications Office of the European Union",
@@ -44,14 +44,14 @@
         "extensions": [
           ".efx"
         ],
-        "configuration": "./language-configuration.json"
+        "configuration": "./dist/efx2.language-configuration.json"
       },
       {
         "id": "efx1",
         "aliases": [
           "EFX-1"
         ],
-        "configuration": "./language-configuration.json"
+        "configuration": "./dist/efx1.language-configuration.json"
       }
     ],
     "commands": [
@@ -236,16 +236,17 @@
     ],
     "configurationDefaults": {
       "[efx]": {
-        "editor.semanticHighlighting.enabled": true
+        "editor.semanticHighlighting.enabled": true,
+        "editor.wordSeparators": "`~!@%^&*()=+[{]}\\|;:'\",<>/?"
       },
       "[efx1]": {
-        "editor.semanticHighlighting.enabled": true
+        "editor.semanticHighlighting.enabled": true,
+        "editor.wordSeparators": "`~!@%^&*()=+[{]}\\|;:'\",<>/?"
       }
     }
   },
   "files": [
     "dist",
-    "language-configuration.json",
     "CHANGELOG.md",
     "LICENSE"
   ],
@@ -267,6 +268,6 @@
     "typescript": "7.0.2"
   },
   "dependencies": {
-    "@op-ted/efx-syntax-highlighter": "0.7.0"
+    "@op-ted/efx-syntax-highlighter": "0.9.0"
   }
 }
