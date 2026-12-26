@@ -45,6 +45,17 @@ export class SemanticTokens {
    * with its modifiers after a dot, as VS Code's selectors write them: 'function.defaultLibrary'.
    */
   at(text: string, occurrence = 0): string | undefined {
+    const token = this.#tokenAt(text, occurrence);
+    return token === undefined ? undefined : [token.type, ...token.modifiers].join('.');
+  }
+
+  /** The text of the token at the first character of a text of the document, its occurrence-th one. */
+  textAt(text: string, occurrence = 0): string | undefined {
+    const token = this.#tokenAt(text, occurrence);
+    return token === undefined ? undefined : this.document.getText(token.range);
+  }
+
+  #tokenAt(text: string, occurrence: number): Token | undefined {
     const content = this.document.getText();
     let offset = content.indexOf(text);
     for (let found = 0; found < occurrence && offset >= 0; found += 1) {
@@ -54,7 +65,6 @@ export class SemanticTokens {
       throw new Error(`the document has no ${text}`);
     }
     const position = this.document.positionAt(offset);
-    const token = this.tokens.find(({ range }) => range.contains(position) && !range.end.isEqual(position));
-    return token === undefined ? undefined : [token.type, ...token.modifiers].join('.');
+    return this.tokens.find(({ range }) => range.contains(position) && !range.end.isEqual(position));
   }
 }

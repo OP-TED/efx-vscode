@@ -98,10 +98,25 @@ suite('Semantic colours', () => {
     assert.equal(tokens.at('auxiliary'), 'efxWord');
     assert.equal(tokens.at('procedure}'), 'efxAssetName');
     assert.equal(tokens.at('|'), 'efxPunctuation');
-    assert.equal(tokens.at(': ${'), 'efxText');
+    // The colon after the caption of a line without an outline marker, which separates it from the content.
+    assert.equal(tokens.at(': ${'), 'efxPunctuation');
+    assert.equal(tokens.at('(${'), 'efxText');
     assert.equal(tokens.at('count'), 'function.defaultLibrary');
     assert.equal(tokens.at('+'), 'operator');
     assert.equal(tokens.at('1}'), 'number');
+  });
+
+  test('colour a date-time literal as one literal', async () => {
+    const { document, editor } = await newFile();
+    const literals = ['2026-12-17T10:00:00Z', '2026-12-17T10:00:00+01:00'];
+    await editor.edit((edit) => edit.insert(new vscode.Position(0, 0),
+      `--- MAIN ---\nWITH ND-Root DISPLAY \${${literals[0]}} \${${literals[1]}};\n`));
+    const tokens = await SemanticTokens.of(document);
+    for (const literal of literals) {
+      assert.equal(tokens.at(literal), 'efxLiteral', literal);
+      assert.equal(tokens.textAt(literal), literal);
+    }
+    await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
   });
 
   test('colour a rules file as rules', async () => {
