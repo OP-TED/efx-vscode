@@ -19,7 +19,8 @@ const KINDS: Readonly<Record<EfxCompletionKind, vscode.CompletionItemKind>> = {
  * read as the kind of file the document holds (EfxReadings), in the worker (EfxWorker), as VS Code's
  * items: each with the icon of its kind and its type, a function as a snippet whose parameters are
  * placeholders to fill in, with its signatures in the documentation. The items replace the word before
- * the cursor.
+ * the cursor, with the `#` before it where they start with one, as the names of the parts of the header
+ * section (`#HEADING`).
  *
  * VS Code asks at the cursor of an editor and, while the word there is typed on, goes on with its
  * request, filtering the answer by what is typed. Once the cursor is in another word, it asks again

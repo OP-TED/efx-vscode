@@ -164,6 +164,91 @@ suite('Completions', () => {
     }
   }).timeout(TYPING_TIMEOUT);
 
+  test('offer current-date-time as a call without parameters, with its signature', async () => {
+    const item = itemOf(await completionsAt('--- MAIN ---\nWITH ND-Root DISPLAY ${cur‸};\n'), 'current-date-time');
+    assert.equal(item.kind, vscode.CompletionItemKind.Function);
+    assert.ok(item.insertText instanceof vscode.SnippetString);
+    assert.equal(item.insertText.value, 'current-date-time()');
+    assert.equal(item.detail, 'DATE_TIME');
+    assert.ok(item.documentation instanceof vscode.MarkdownString);
+    assert.ok(item.documentation.value.includes('current-date-time() -> DATE_TIME'));
+    assert.deepEqual(item.range, new vscode.Range(1, 23, 1, 26));
+  });
+
+  test('offer dateTime after the colon of a field', async () => {
+    const item = itemOf(await completionsAt('--- MAIN ---\nWITH ND-Root DISPLAY ${BT-05(a)-notice:‸};\n'), 'dateTime');
+    assert.equal(item.kind, vscode.CompletionItemKind.Property);
+    assert.equal(item.detail, 'DATE_TIME');
+    assert.equal(item.insertText, 'dateTime');
+  });
+
+  // The type and the function date-time share their label: where the types are offered, only the type comes.
+  test('offer the type date-time wherever the types are offered', async () => {
+    for (const text of ['LET ‸', '--- TEMPLATE greet ---\nLET ‸', '--- MAIN ---\nWITH ND-Root, ‸', '--- MAIN ---\nWITH ND-Root DISPLAY ${for ‸',
+      '--- MAIN ---\nWITH ND-Root DISPLAY ${every ‸', 'LET text:?f(‸']) {
+      const items = await completionsAt(text);
+      assert.equal(itemOf(items, 'date').kind, vscode.CompletionItemKind.Keyword, text);
+      const dateTimes = items.filter(({ label }) => label === 'date-time');
+      assert.deepEqual(dateTimes.map(({ kind, detail, insertText }) => ({ kind, detail, insertText })),
+        [{ kind: vscode.CompletionItemKind.Keyword, detail: 'DATE_TIME', insertText: 'date-time' }], text);
+    }
+  });
+
+  test('offer the function date-time as a call, with its signature', async () => {
+    const items = await completionsAt('--- MAIN ---\nWITH ND-Root DISPLAY ${date-ti‸};\n');
+    const dateTimes = items.filter(({ label }) => label === 'date-time');
+    assert.equal(dateTimes.length, 1);
+    const [item] = dateTimes;
+    assert.equal(item.kind, vscode.CompletionItemKind.Function);
+    assert.ok(item.insertText instanceof vscode.SnippetString);
+    assert.equal(item.insertText.value, 'date-time(${1:value})');
+    assert.equal(item.detail, 'DATE_TIME');
+    assert.ok(item.documentation instanceof vscode.MarkdownString);
+    assert.ok(item.documentation.value.includes('date-time(value TEXT) -> DATE_TIME'));
+    // The call replaces the word typed, `date-ti`.
+    assert.deepEqual(item.range, new vscode.Range(1, 23, 1, 30));
+  });
+
+  test('show the signatures of the functions that also take a date-time', async () => {
+    for (const [typed, label, signature] of [
+      ['yea', 'year', 'year(value DATE_TIME) -> NUMBER'],
+      ['add-d', 'add-duration', 'add-duration(dateTime DATE_TIME, duration DURATION) -> DATE_TIME'],
+      ['tex', 'text', 'text(value DATE_TIME) -> TEXT'],
+    ]) {
+      const { documentation } = itemOf(await completionsAt(`--- MAIN ---\nWITH ND-Root DISPLAY \${${typed}‸};\n`), label);
+      assert.ok(documentation instanceof vscode.MarkdownString, label);
+      assert.ok(documentation.value.includes(signature), documentation.value);
+    }
+  });
+
+  // The names of the parts of the header section start with a `#`, which is not part of a word: their
+  // items replace the word with the `#` before it.
+  test('offer the names of the parts of the header, which replace the word with its #', async () => {
+    const heading = itemOf(await completionsAt('--- HEADER ---\n#HE‸\n'), '#HEADING');
+    assert.equal(heading.kind, vscode.CompletionItemKind.Keyword);
+    assert.equal(heading.insertText, '#HEADING');
+    assert.deepEqual(heading.range, new vscode.Range(1, 0, 1, 3));
+    // Asked for just after the `#`, as with Ctrl+Space, the names come too.
+    assert.ok(labelsOf(await completionsAt('--- HEADER ---\n#‸\n')).includes('#PUBLICATION-DATE'));
+  });
+
+  // VS Code asks at the first letter after the `#`, and filters the items by what is typed from the `#`.
+  // Accepting does nothing before the list shows: the test accepts until the name is written.
+  test('write the name of a part of the header typed after its #', async () => {
+    const editor = await EfxEditor.open('--- HEADER ---\n');
+    try {
+      editor.cursor = editor.text.length;
+      await editor.type('#HE');
+      await until(async () => {
+        await editor.run('acceptSelectedSuggestion');
+        return editor.text !== '--- HEADER ---\n#HE';
+      }, 'VS Code offered nothing to accept after #HE');
+      assert.equal(editor.text, '--- HEADER ---\n#HEADING');
+    } finally {
+      await editor.close();
+    }
+  }).timeout(TYPING_TIMEOUT);
+
   test('offer nothing in a comment, nor in EFX-1', async () => {
     assert.deepEqual(await completionsAt('--- MAIN ---\nWITH ND-Root DISPLAY x; // co‸\n'), []);
     assert.deepEqual(await completionsAt('{ND-Root} ${co‸}\n', 'efx1'), []);
